@@ -38,7 +38,7 @@
   .meta .editable{border-bottom:1px dashed var(--line)}
   .sync{font-size:12px;color:var(--ink-2);display:flex;align-items:center;gap:7px;white-space:nowrap;padding-top:7px;font-weight:500}
   .sync .led{width:8px;height:8px;border-radius:50%;background:var(--done);transition:.3s}
-  .sync.saving .led{background:var(--warn)} .sync.offline .led{background:var(--ink-2)} .sync.noconfig .led{background:var(--accent)}
+  .sync.saving .led{background:var(--warn)} .sync.offline .led{background:var(--ink-2)}
 
   /* nav */
   .nav{display:flex;gap:30px;border-bottom:1px solid var(--line);margin:20px 0 4px}
@@ -451,24 +451,11 @@ function normalizeData(d){
   }catch(e){}
 })();
 
-/* ===================== 云端同步（GitHub 仓库存储） ===================== */
-/* ---- 数据存 GitHub 仓库的 board.json；令牌由用户在本机输入一次（存 localStorage，不进代码、不公开） ---- */
-const GH_REPO = "xijue233/my-home";
-const GH_PATH = "board.json";
-const GH_API = "https://api.github.com/repos/"+GH_REPO+"/contents/"+GH_PATH;
-const GH_PAT_KEY = "xijue_gh_pat";
-function ghPat(){ try{ return localStorage.getItem(GH_PAT_KEY)||""; }catch(e){ return ""; } }
-function ghHeaders(){ return { Authorization:"Bearer "+ghPat(), Accept:"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28" }; }
-function b64utf8(str){
-  const u=new Uint8Array(new TextEncoder().encode(str)); let o="";
-  for(let i=0;i<u.length;i++) o+=String.fromCharCode(u[i]);
-  return btoa(o);
-}
-function ub64utf8(s){
-  const bin=atob(s.replace(/\s/g,"")); const u=new Uint8Array(bin.length);
-  for(let i=0;i<bin.length;i++) u[i]=bin.charCodeAt(i);
-  return new TextDecoder().decode(u);
-}
+/* ===================== 云端同步 ===================== */
+/* ---- Supabase 云端同步：直接用 fetch 调 REST 接口，不再依赖第三方 CDN 库（大陆更稳） ---- */
+const SUPABASE_URL = "https://gjysocgnwgljlpkurixk.supabase.co";
+const SUPABASE_KEY = "sb_publishable_U1KSb2iH9KmtXbmOQuB_yw_-IpdKROv";
+const SB_HEAD = { apikey:SUPABASE_KEY, Authorization:"Bearer "+SUPABASE_KEY, "Content-Type":"application/json" };
 
 let saveTimer = null;
 
@@ -476,23 +463,20 @@ function serialize(){ return { project:DATA.project, stages:DATA.stages, hard:DA
 function editing(){ const a=document.activeElement; return a && a.isContentEditable; }
 function setSync(state){
   const el=$("#sync"), t=$("#syncTxt");
-  el.classList.remove("saving","offline","noconfig");
+  el.classList.remove("saving","offline");
   if(state==="saving"){ el.classList.add("saving"); t.textContent="保存中…"; }
-  else if(state==="noconfig"){ el.classList.add("noconfig"); t.textContent="点这里开启同步"; }
-  else if(state==="offline"){ el.classList.add("offline"); t.textContent="本机模式（同步失败）"; }
+  else if(state==="offline"){ el.classList.add("offline"); t.textContent="本机模式（未连云端）"; }
   else { t.textContent="已同步"; }
 }
 async function push(){
-  if(!ghPat()){ setSync("noconfig"); return; }
   setSync("saving");
   try{
     const payload = serialize();
-    const head = await fetch(GH_API+"?t="+Date.now(), { headers:ghHeaders() });
-    let sha=null;
-    if(head.ok){ const j=await head.json(); sha=j.sha; }
-    const body = { message:"sync board", content:b64utf8(JSON.stringify(payload)) };
-    if(sha) body.sha=sha;
-    const res = await fetch(GH_API, { method:"PUT", headers:{...ghHeaders(),"Content-Type":"application/json"}, body:JSON.stringify(body) });
+    const res = await fetch(SUPABASE_URL+"/rest/v1/board", {
+      method:"POST",
+      headers:{...SB_HEAD, Prefer:"resolution=merge-duplicates,return=minimal"},
+      body:JSON.stringify([{ id:1, data:payload, updated_at:new Date().toISOString() }])
+    });
     if(!res.ok) throw new Error("HTTP "+res.status);
     localUpdatedAt = payload.updatedAt; setSync("ok"); cacheNow();
   }catch(e){ console.error(e); cacheNow(); setSync("offline"); }
@@ -500,13 +484,12 @@ async function push(){
 function scheduleSave(){ clearTimeout(saveTimer); saveTimer=setTimeout(push,500); }
 
 async function pull(){
-  if(!ghPat()){ firstLoad=false; setSync("noconfig"); return; }
   try{
-    const res = await fetch(GH_API+"?t="+Date.now(), { headers:ghHeaders() });
-    if(res.status===404){ firstLoad=false; await push(); return; }
+    const res = await fetch(SUPABASE_URL+"/rest/v1/board?select=data&id=eq.1", { headers:SB_HEAD });
     if(!res.ok) throw new Error("HTTP "+res.status);
-    const j = await res.json();
-    const d = JSON.parse(ub64utf8(j.content));
+    const rows = await res.json();
+    if(!rows.length){ await push(); return; }
+    const d = rows[0].data;
     const cloudNewer = d.updatedAt && d.updatedAt > localUpdatedAt;
     if(firstLoad || (cloudNewer && !editing())){
       applyData(d); renderAll(); localUpdatedAt=d.updatedAt||localUpdatedAt;
@@ -721,18 +704,6 @@ document.querySelectorAll(".nav button").forEach(t=>t.addEventListener("click",(
   document.querySelectorAll(".panel").forEach(x=>x.classList.remove("active"));
   t.classList.add("active"); $("#panel-"+t.dataset.tab).classList.add("active");
 }));
-
-/* 点顶部同步状态 → 配置 GitHub 令牌（只存本机，不进代码、不上传） */
-$("#sync").style.cursor="pointer";
-$("#sync").addEventListener("click",()=>{
-  const cur=ghPat();
-  const v=prompt(cur? "同步令牌已配置。留空并点确定可清除；粘贴新令牌可替换："
-                   : "粘贴 GitHub Token（只需一次，只存本机，不上传、不公开）：","");
-  if(v===null) return;
-  if(v.trim()===""){ localStorage.removeItem(GH_PAT_KEY); setSync("noconfig"); return; }
-  localStorage.setItem(GH_PAT_KEY, v.trim());
-  setSync("saving"); pull();
-});
 
 /* 启动：先渲染默认，再拉云端；之后每 8 秒 + 回到页面时刷新 */
 renderAll();
